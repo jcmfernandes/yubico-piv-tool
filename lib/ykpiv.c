@@ -117,8 +117,9 @@
  *
  * The PIN is only re-verified if it has all its tries left, so failed attempts
  * by anyone stay visible and a stale cached PIN costs at most one try in
- * total. This needs PIN metadata, so firmware 5.3 or later; older devices are
- * never recovered.
+ * total, reported as YKPIV_WRONG_PIN. Otherwise the operation is still
+ * retried if another application was selected. This needs PIN metadata, so
+ * firmware 5.3 or later; older devices are never recovered.
  *
  * Nothing is recovered without a cached PIN (DISABLE_PIN_CACHE turns this off,
  * and so do PIN policy never keys used without a login), without a readable
@@ -1774,8 +1775,9 @@ ykpiv_rc ykpiv_hex_decode(const char *hex_in, size_t in_len,
 }
 
 #if ENABLE_APPLICATION_RECOVERY
-/* Called after an operation failed with sw. Returns YKPIV_OK if the PIV login
- * was lost and has been restored, so the operation is worth retrying. */
+/* Called after an operation failed with sw. Returns YKPIV_OK if the operation
+ * is worth retrying: PIV was selected again, or its lost login restored.
+ * Returns YKPIV_WRONG_PIN if the cached PIN was rejected. */
 static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state, int sw) {
   ykpiv_rc res;
   uint32_t serial = state->serial;
@@ -1801,6 +1803,9 @@ static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state, int sw) {
     // Not about the login: the failure was genuine.
     return YKPIV_GENERIC_ERROR;
   }
+  // Once PIV is selected again the operation is worth retrying, even if
+  // the login isn't restored.
+  ykpiv_rc skipped = piv_selected ? YKPIV_GENERIC_ERROR : YKPIV_OK;
 
   // Select PIV and make sure it is the same device.
   state->serial = 0;
@@ -1816,8 +1821,8 @@ static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state, int sw) {
 
   // PIN metadata (key reference 0x80): tag 0x06 holds the total and
   // remaining tries.
-  if ((res = _ykpiv_get_metadata(state, 0x80, data, &recv_len)) != YKPIV_OK) {
-    return res;
+  if (_ykpiv_get_metadata(state, 0x80, data, &recv_len) != YKPIV_OK) {
+    return skipped;
   }
   for (unsigned long i = 0; i + 2 <= recv_len; i += 2 + data[i + 1]) {
     if (data[i] == 0x06 && data[i + 1] == 2 && i + 4 <= recv_len) {
@@ -1827,7 +1832,7 @@ static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state, int sw) {
   }
   if (total < 1 || remaining != total) {
     DBG("Recovery skipped: %d of %d PIN tries left", remaining, total);
-    return YKPIV_GENERIC_ERROR;
+    return skipped;
   }
 
   size_t pin_len = strlen(state->pin);
@@ -1927,11 +1932,18 @@ static ykpiv_rc _general_authenticate(ykpiv_state *state,
     return res;
   }
 #if ENABLE_APPLICATION_RECOVERY
-  if(sw != SW_SUCCESS && _ykpiv_recover_application(state, sw) == YKPIV_OK) {
-    DBG("PIV login restored, retrying");
-    recv_len = sizeof(data);
-    if((res = _ykpiv_transfer_data(state, templ, indata, (unsigned long)(dataptr - indata), data, &recv_len, &sw)) != YKPIV_OK) {
+  if(sw != SW_SUCCESS) {
+    res = _ykpiv_recover_application(state, sw);
+    if(res == YKPIV_WRONG_PIN) {
+      // A PIN try was spent: report that rather than the first failure.
       return res;
+    }
+    if(res == YKPIV_OK) {
+      DBG("PIV recovered, retrying");
+      recv_len = sizeof(data);
+      if((res = _ykpiv_transfer_data(state, templ, indata, (unsigned long)(dataptr - indata), data, &recv_len, &sw)) != YKPIV_OK) {
+        return res;
+      }
     }
   }
 #endif
