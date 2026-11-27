@@ -1015,6 +1015,51 @@ START_TEST(test_allocator) {
 }
 END_TEST
 
+// Runs when the library and the tests are built with the define set, e.g.
+// through CMAKE_C_FLAGS.
+#ifndef ENABLE_APPLICATION_RECOVERY
+#define ENABLE_APPLICATION_RECOVERY 0
+#endif
+
+#if ENABLE_APPLICATION_RECOVERY
+START_TEST(test_application_recovery) {
+  ykpiv_rc res;
+  unsigned char data[256] = {0};
+  unsigned char data_in[256] = {0};
+  int len = sizeof(data);
+  size_t len2 = sizeof(data);
+  unsigned char select_templ[] = {0x00, YKPIV_INS_SELECT_APPLICATION, 0x04, 0x00};
+  unsigned char mgmt_aid[] = {0xa0, 0x00, 0x00, 0x05, 0x27, 0x47, 0x11, 0x17};
+  unsigned long recv_len = sizeof(data);
+  int sw = 0;
+
+  // Older firmware is never recovered.
+  if (!is_version_compatible(g_state, 5, 3, 0))
+    return;
+
+  import_key(0x9a, YKPIV_PINPOLICY_DEFAULT);
+
+  // Cache the PIN.
+  res = ykpiv_verify(g_state, "123456", NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_decipher_data(g_state, data_in, (size_t)len, data, &len2, YKPIV_ALGO_RSA2048, 0x9a);
+  ck_assert_int_eq(res, YKPIV_OK);
+
+  // Select another application, as a process sharing the device would.
+  // This loses the PIV login without a card reset.
+  res = ykpiv_transfer_data(g_state, select_templ, mgmt_aid, sizeof(mgmt_aid), data, &recv_len, &sw);
+  ck_assert_int_eq(res, YKPIV_OK);
+  ck_assert_int_eq(sw, SW_SUCCESS);
+
+  // The operation fails, gets PIV selected and the cached PIN verified again,
+  // and is retried.
+  len2 = sizeof(data);
+  res = ykpiv_decipher_data(g_state, data_in, (size_t)len, data, &len2, YKPIV_ALGO_RSA2048, 0x9a);
+  ck_assert_int_eq(res, YKPIV_OK);
+}
+END_TEST
+#endif
+
 START_TEST(test_pin_cache) {
   ykpiv_rc res;
   ykpiv_state *local_state;
@@ -1099,6 +1144,9 @@ static Suite *test_suite(void) {
   tcase_add_test(tc, test_import_key);
   tcase_add_test(tc, test_pin_policy_always);
   tcase_add_test(tc, test_generate_key);
+#if ENABLE_APPLICATION_RECOVERY
+  tcase_add_test(tc, test_application_recovery);
+#endif
   tcase_add_test(tc, test_pin_cache);
 
   // Must be last: tear down and re-test with custom memory allocator
