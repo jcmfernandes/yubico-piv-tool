@@ -1162,9 +1162,12 @@ ykpiv_rc _ykpiv_begin_transaction(ykpiv_state *state) {
     return YKPIV_OK;
 Cleanup:
     // Keep comparing against the expected card on the next reset, rather
-    // than 0, which matches a card whose serial can't be read.
-    state->serial = serial;
-    state->ver = ver;
+    // than 0, which matches a card whose serial can't be read. A serial
+    // that was never read can't be compared: adopt this card's.
+    if(serial) {
+      state->serial = serial;
+      state->ver = ver;
+    }
     // Callers only end the transaction when this succeeds.
     _ykpiv_end_transaction(state);
     return res;
