@@ -102,6 +102,50 @@
 #define ENABLE_APPLICATION_RESELECTION 0
 #endif
 
+/**
+ * ENABLE_APPLICATION_RECOVERY - recover the PIV login after a failed operation
+ *
+ * If this is enabled and a sign, decipher or key agreement operation fails
+ * while the PIV PIN is no longer verified, either because another application
+ * is selected or with a security status error, the PIV application is
+ * re-selected, the device is checked to have the same serial, the cached PIN
+ * is verified again, and the operation is retried once.
+ *
+ * This allows a long-running PIV application to keep its login while another
+ * process shares the device and selects a different application without
+ * resetting it, e.g. GnuPG's scdaemon with pcsc-shared using OpenPGP.
+ *
+ * The PIN is only re-verified if it has all its tries left, so failed attempts
+ * by anyone stay visible and a stale cached PIN costs at most one try in
+ * total, reported as YKPIV_WRONG_PIN. Otherwise the operation is still
+ * retried if another application was selected. This needs PIN metadata, so
+ * firmware 5.3 or later; older devices are never recovered.
+ *
+ * Nothing is recovered without a cached PIN (DISABLE_PIN_CACHE turns this off,
+ * and so do PIN policy never keys used without a login), without a readable
+ * serial, on a connection that requested SCP11, or for PIN policy always keys:
+ * the recovery ends with a command that drops the always-authenticated state,
+ * and removing it would let those keys sign with the cached PIN. Only the PIN
+ * is restored, not the MGM_KEY authentication, which re-selecting drops.
+ *
+ * A security status error has other causes too, e.g. a touch that timed out:
+ * while the PIN is not verified, those are recovered and retried as well.
+ *
+ * Checking the state sends commands even when nothing is recovered, leaving
+ * PIV selected. ykpiv_auth_deauthenticate() clears the caches, so that logout
+ * is not undone. Any other loss of the login is, on the next failing
+ * operation: a logout by another process, or ykpiv_get_pin_retries()
+ * unverifying the PIN. The restored login is usable by every process sharing
+ * the device.
+ *
+ * Requires ENABLE_IMPLICIT_TRANSACTIONS, so the checks and the verification
+ * are not interleaved with other processes.
+ *
+ */
+#ifndef ENABLE_APPLICATION_RECOVERY
+#define ENABLE_APPLICATION_RECOVERY 0
+#endif
+
 
 /**
  * ENABLE_IMPLICIT_TRANSACTIONS - call SCardBeginTransaction for all public API calls
@@ -116,6 +160,10 @@
  */
 #ifndef ENABLE_IMPLICIT_TRANSACTIONS
 #define ENABLE_IMPLICIT_TRANSACTIONS 1
+#endif
+
+#if ENABLE_APPLICATION_RECOVERY && !ENABLE_IMPLICIT_TRANSACTIONS
+#error "ENABLE_APPLICATION_RECOVERY requires ENABLE_IMPLICIT_TRANSACTIONS"
 #endif
 
 /**
@@ -1019,6 +1067,7 @@ ykpiv_rc ykpiv_connect_ex(ykpiv_state *state, const char *wanted, bool scp11) {
   // at this point, card should not equal state->card, to allow _ykpiv_connect() to determine device type
   if (YKPIV_OK == _ykpiv_connect(state, state->context, card)) {
     state->scp11_state.security_level = 0;
+    state->scp11_requested = scp11;
     /*
       * Select applet.  This is done here instead of in _ykpiv_connect() because
       * you may not want to select the applet when connecting to a card handle that
@@ -1726,6 +1775,78 @@ ykpiv_rc ykpiv_hex_decode(const char *hex_in, size_t in_len,
   return YKPIV_OK;
 }
 
+#if ENABLE_APPLICATION_RECOVERY
+/* Called after an operation failed with sw. Returns YKPIV_OK if the operation
+ * is worth retrying: PIV was selected again, or its lost login restored.
+ * Returns YKPIV_WRONG_PIN if the cached PIN was rejected. */
+static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state, int sw) {
+  ykpiv_rc res;
+  uint32_t serial = state->serial;
+  unsigned char data[256] = {0};
+  unsigned long recv_len = sizeof(data);
+  int total = -1, remaining = -1;
+
+  if (!state->pin || !serial || state->scp11_requested || !is_version_compatible(state, 5, 3, 0)) {
+    return YKPIV_GENERIC_ERROR;
+  }
+
+  int tries = state->tries;
+  res = _ykpiv_verify(state, NULL, NULL, false, false);
+  state->tries = tries;
+  if (res == YKPIV_OK) {
+    // Still logged in: the failure was genuine.
+    return YKPIV_GENERIC_ERROR;
+  }
+  // PIV reports the tries of an unverified PIN; anything else answering is
+  // another application.
+  bool piv_selected = res == YKPIV_WRONG_PIN || res == YKPIV_PIN_LOCKED;
+  if (piv_selected && sw != SW_ERR_SECURITY_STATUS) {
+    // Not about the login: the failure was genuine.
+    return YKPIV_GENERIC_ERROR;
+  }
+  // Once PIV is selected again the operation is worth retrying, even if
+  // the login isn't restored.
+  ykpiv_rc skipped = piv_selected ? YKPIV_GENERIC_ERROR : YKPIV_OK;
+
+  // Select PIV and make sure it is the same device.
+  state->serial = 0;
+  res = _ykpiv_select_application(state, false);
+  if (res == YKPIV_OK && state->serial != serial) {
+    DBG("Recovery failed: card #%u, expected #%u", state->serial, serial);
+    res = YKPIV_GENERIC_ERROR;
+  }
+  if (res != YKPIV_OK) {
+    state->serial = serial;
+    return res;
+  }
+
+  // PIN metadata (key reference 0x80): tag 0x06 holds the total and
+  // remaining tries.
+  if (_ykpiv_get_metadata(state, 0x80, data, &recv_len) != YKPIV_OK) {
+    return skipped;
+  }
+  for (unsigned long i = 0; i + 2 <= recv_len; i += 2 + data[i + 1]) {
+    if (data[i] == 0x06 && data[i + 1] == 2 && i + 4 <= recv_len) {
+      total = data[i + 2];
+      remaining = data[i + 3];
+    }
+  }
+  if (total < 1 || remaining != total) {
+    DBG("Recovery skipped: %d of %d PIN tries left", remaining, total);
+    return skipped;
+  }
+
+  size_t pin_len = strlen(state->pin);
+  if ((res = _ykpiv_verify(state, state->pin, &pin_len, false, false)) != YKPIV_OK) {
+    return res;
+  }
+  // De-authenticate always-authenticate keys by running an arbitrary command.
+  // Without this, those keys would sign with the cached PIN on the retry.
+  recv_len = sizeof(data);
+  return _ykpiv_fetch_object(state, YKPIV_OBJ_DISCOVERY, data, &recv_len);
+}
+#endif
+
 static ykpiv_rc _general_authenticate(ykpiv_state *state,
     const unsigned char *sign_in, size_t in_len,
     unsigned char *out, size_t *out_len,
@@ -1811,6 +1932,22 @@ static ykpiv_rc _general_authenticate(ykpiv_state *state,
   if((res = _ykpiv_transfer_data(state, templ, indata, (unsigned long)(dataptr - indata), data, &recv_len, &sw)) != YKPIV_OK) {
     return res;
   }
+#if ENABLE_APPLICATION_RECOVERY
+  if(sw != SW_SUCCESS) {
+    res = _ykpiv_recover_application(state, sw);
+    if(res == YKPIV_WRONG_PIN) {
+      // A PIN try was spent: report that rather than the first failure.
+      return res;
+    }
+    if(res == YKPIV_OK) {
+      DBG("PIV recovered, retrying");
+      recv_len = sizeof(data);
+      if((res = _ykpiv_transfer_data(state, templ, indata, (unsigned long)(dataptr - indata), data, &recv_len, &sw)) != YKPIV_OK) {
+        return res;
+      }
+    }
+  }
+#endif
   res = ykpiv_translate_sw_ex(__FUNCTION__, sw);
   if(res != YKPIV_OK) {
     DBG("Sign command failed");
@@ -2810,6 +2947,11 @@ ykpiv_rc ykpiv_auth_deauthenticate(ykpiv_state *state) {
   ykpiv_rc res = YKPIV_OK;
 
   if (NULL == state) return YKPIV_ARGUMENT_ERROR;
+
+#if ENABLE_APPLICATION_RECOVERY
+  _cache_pin(state, NULL, 0);
+  _cache_mgm_key(state, NULL, 0);
+#endif
 
   if (YKPIV_OK != (res = _ykpiv_begin_transaction(state))) return res;
 
