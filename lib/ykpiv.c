@@ -1129,6 +1129,20 @@ ykpiv_rc _ykpiv_begin_transaction(ykpiv_state *state) {
     if(state->serial != serial) {
       DBG("Card #%u detected, was expecting card #%u", state->serial, serial);
       res = YKPIV_GENERIC_ERROR;
+      if(serial) {
+        // The reset is now consumed, so later calls would skip this check
+        // and reach the other card: forget the expected one instead.
+        _ykpiv_end_transaction(state);
+        SCardDisconnect(state->card, SCARD_LEAVE_CARD);
+        state->card = 0;
+        state->serial = 0;
+        state->ver.major = 0;
+        state->ver.minor = 0;
+        state->ver.patch = 0;
+        _cache_pin(state, NULL, 0);
+        _cache_mgm_key(state, NULL, 0);
+        return res;
+      }
       goto Cleanup;
     }
     if(state->mgm_key) {
