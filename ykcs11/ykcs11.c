@@ -1298,7 +1298,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_Login)(
     locking.pfnLockMutex(session->slot->mutex);
 
     // We allow multiple logins for CKU_CONTEXT_SPECIFIC (we allow it regardless of CKA_ALWAYS_AUTHENTICATE because it's based on hardcoded tables and might be wrong)
-    if (session->slot->login_state == YKCS11_USER && userType == CKU_USER) {
+    // A USER session logs in again if the card no longer is, e.g. after a reset that followed a failed PIN attempt elsewhere
+    if (session->slot->login_state == YKCS11_USER && userType == CKU_USER &&
+        ykpiv_verify(session->slot->piv_state, NULL, NULL) == YKPIV_OK) {
       DBG("Tried to log-in USER to a USER session");
       locking.pfnUnlockMutex(session->slot->mutex);
       rv = CKR_USER_ALREADY_LOGGED_IN;
