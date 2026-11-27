@@ -1182,8 +1182,12 @@ ykpiv_rc _ykpiv_begin_transaction(ykpiv_state *state) {
       if((res = _ykpiv_authenticate2(state, state->mgm_key, state->mgm_len)) != YKPIV_OK)
         goto Cleanup;
     }
-    // Without the re-verification the caller finds itself logged out.
-    if (state->pin && _ykpiv_pin_tries_intact(state)) {
+    if (state->pin && !_ykpiv_pin_tries_intact(state)) {
+      // The caller finds itself logged out. Forget the PIN too: verified
+      // after a later reset it would undo that, or cost a try if stale.
+      _cache_pin(state, NULL, 0);
+    }
+    if (state->pin) {
       size_t pin_len = strlen(state->pin);
       if((res = _ykpiv_verify(state, state->pin, &pin_len, false, false)) != YKPIV_OK)
         goto Cleanup;
