@@ -1072,6 +1072,49 @@ START_TEST(test_pin_cache) {
   ck_assert_int_eq(res, YKPIV_OK);
 }
 END_TEST
+
+START_TEST(test_reset_recovery_failure) {
+  ykpiv_rc res;
+  ykpiv_state *local_state;
+  uint32_t serial = 0;
+
+  // Cache the PIN on the global context.
+  res = ykpiv_verify(g_state, "123456", NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+
+  // Change the PIN from another context and close it.  This makes the cached
+  // PIN stale and forces a card reset.
+  res = ykpiv_init(&local_state, true);
+  ck_assert_int_eq(res, YKPIV_OK);
+  ck_assert_ptr_nonnull(local_state);
+  res = ykpiv_connect(local_state, NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_change_pin(local_state, "123456", 6, "654321", 6, NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_disconnect(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_done(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+
+  // The automatic reconnect on the global context fails to re-verify.
+  res = ykpiv_get_serial(g_state, &serial);
+  ck_assert_int_eq(res, YKPIV_WRONG_PIN);
+
+  // The failed reconnect must have ended its transaction: otherwise another
+  // context blocks here.  Restore the PIN, which also restores its retries.
+  res = ykpiv_init(&local_state, true);
+  ck_assert_int_eq(res, YKPIV_OK);
+  ck_assert_ptr_nonnull(local_state);
+  res = ykpiv_connect(local_state, NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_change_pin(local_state, "654321", 6, "123456", 6, NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_disconnect(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_done(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+}
+END_TEST
 #endif
 
 static Suite *test_suite(void) {
@@ -1100,6 +1143,7 @@ static Suite *test_suite(void) {
   tcase_add_test(tc, test_pin_policy_always);
   tcase_add_test(tc, test_generate_key);
   tcase_add_test(tc, test_pin_cache);
+  tcase_add_test(tc, test_reset_recovery_failure);
 
   // Must be last: tear down and re-test with custom memory allocator
   tcase_add_test(tc, test_allocator);
