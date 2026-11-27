@@ -31,6 +31,7 @@
 #include "../../common/openssl-compat.h"
 #include "../ykcs11.h"
 #include "../ykcs11-config.h"
+#include "ykpiv.h"
 
 #include <string.h>
 
@@ -426,6 +427,37 @@ static void test_login() {
   asrt(funcs->C_CloseSession(session1), CKR_OK, "CloseSession");
   asrt(funcs->C_Finalize(NULL), CKR_OK, "FINALIZE");
   dprintf(0, "TEST END: test_login()\n");
+}
+
+static void test_login_after_failed_attempt() {
+  dprintf(0, "TEST START: test_login_after_failed_attempt()\n");
+  CK_SESSION_HANDLE session;
+  CK_TOKEN_INFO     info;
+  ykpiv_state       *state;
+  int               tries = 0;
+
+  init_connection();
+  asrt(funcs->C_GetTokenInfo(0, &info), CKR_OK, "GetTokeninfo");
+  asrt(funcs->C_OpenSession(0, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL, NULL, &session), CKR_OK, "OpenSession");
+  asrt(funcs->C_Login(session, CKU_USER, "123456", 6), CKR_OK, "Login USER");
+  asrt(funcs->C_Login(session, CKU_USER, "123456", 6), CKR_USER_ALREADY_LOGGED_IN, "Login USER again");
+
+  // Another application guesses a wrong PIN and disconnects, which resets the card
+  asrt(ykpiv_init(&state, 0), YKPIV_OK, "ykpiv_init");
+  asrt(ykpiv_connect(state, NULL), YKPIV_OK, "ykpiv_connect");
+  asrt(ykpiv_verify(state, "654321", &tries), YKPIV_WRONG_PIN, "ykpiv_verify wrong PIN");
+  asrt(ykpiv_done(state), YKPIV_OK, "ykpiv_done");
+
+  // Firmware 5.3 and later then stays logged out, and the USER session has to be able to log in again
+  if(info.firmwareVersion.major > 5 || (info.firmwareVersion.major == 5 && info.firmwareVersion.minor >= 30)) {
+    asrt(funcs->C_Login(session, CKU_USER, "123456", 6), CKR_OK, "Login USER after failed attempt");
+  }
+  asrt(funcs->C_Login(session, CKU_USER, "123456", 6), CKR_USER_ALREADY_LOGGED_IN, "Login USER again");
+
+  asrt(funcs->C_Logout(session), CKR_OK, "Logout USER");
+  asrt(funcs->C_CloseSession(session), CKR_OK, "CloseSession");
+  asrt(funcs->C_Finalize(NULL), CKR_OK, "FINALIZE");
+  dprintf(0, "TEST END: test_login_after_failed_attempt()\n");
 }
 
 static void test_login_order() {
@@ -948,6 +980,7 @@ int main(void) {
   test_multiple_sessions();
   test_max_multiple_sessions();
   test_login();
+  test_login_after_failed_attempt();
   test_login_order();
   test_digest();
   test_generate_eccp256();
