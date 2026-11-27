@@ -106,9 +106,10 @@
  * ENABLE_APPLICATION_RECOVERY - recover the PIV login after a failed operation
  *
  * If this is enabled and a sign, decipher or key agreement operation fails
- * while the PIV PIN is no longer verified, the PIV application is re-selected,
- * the device is checked to have the same serial, the cached PIN is verified
- * again, and the operation is retried once.
+ * while the PIV PIN is no longer verified, either because another application
+ * is selected or with a security status error, the PIV application is
+ * re-selected, the device is checked to have the same serial, the cached PIN
+ * is verified again, and the operation is retried once.
  *
  * This allows a long-running PIV application to keep its login while another
  * process shares the device and selects a different application without
@@ -124,7 +125,10 @@
  * serial, on a connection that requested SCP11, or for PIN policy always keys:
  * the recovery ends with a command that drops the always-authenticated state,
  * and removing it would let those keys sign with the cached PIN. Only the PIN
- * is restored, not the MGM_KEY.
+ * is restored, not the MGM_KEY authentication, which re-selecting drops.
+ *
+ * A security status error has other causes too, e.g. a touch that timed out:
+ * while the PIN is not verified, those are recovered and retried as well.
  *
  * Checking the state sends commands even when nothing is recovered, leaving
  * PIV selected. ykpiv_auth_deauthenticate() clears the caches, so a logout in
@@ -1770,9 +1774,9 @@ ykpiv_rc ykpiv_hex_decode(const char *hex_in, size_t in_len,
 }
 
 #if ENABLE_APPLICATION_RECOVERY
-/* Called after an operation failed. Returns YKPIV_OK if the PIV login was
- * lost and has been restored, so the operation is worth retrying. */
-static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state) {
+/* Called after an operation failed with sw. Returns YKPIV_OK if the PIV login
+ * was lost and has been restored, so the operation is worth retrying. */
+static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state, int sw) {
   ykpiv_rc res;
   uint32_t serial = state->serial;
   unsigned char data[256] = {0};
@@ -1790,8 +1794,15 @@ static ykpiv_rc _ykpiv_recover_application(ykpiv_state *state) {
     // Still logged in: the failure was genuine.
     return YKPIV_GENERIC_ERROR;
   }
+  // PIV reports the tries of an unverified PIN; anything else answering is
+  // another application.
+  bool piv_selected = res == YKPIV_WRONG_PIN || res == YKPIV_PIN_LOCKED;
+  if (piv_selected && sw != SW_ERR_SECURITY_STATUS) {
+    // Not about the login: the failure was genuine.
+    return YKPIV_GENERIC_ERROR;
+  }
 
-  // Whatever answered, select PIV and make sure it is the same device.
+  // Select PIV and make sure it is the same device.
   state->serial = 0;
   res = _ykpiv_select_application(state, false);
   if (res == YKPIV_OK && state->serial != serial) {
@@ -1916,7 +1927,7 @@ static ykpiv_rc _general_authenticate(ykpiv_state *state,
     return res;
   }
 #if ENABLE_APPLICATION_RECOVERY
-  if(sw != SW_SUCCESS && _ykpiv_recover_application(state) == YKPIV_OK) {
+  if(sw != SW_SUCCESS && _ykpiv_recover_application(state, sw) == YKPIV_OK) {
     DBG("PIV login restored, retrying");
     recv_len = sizeof(data);
     if((res = _ykpiv_transfer_data(state, templ, indata, (unsigned long)(dataptr - indata), data, &recv_len, &sw)) != YKPIV_OK) {
