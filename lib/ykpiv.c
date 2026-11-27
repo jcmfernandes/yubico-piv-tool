@@ -1168,7 +1168,7 @@ Cleanup:
       state->serial = serial;
       state->ver = ver;
     }
-    // Callers only end the transaction when this succeeds.
+    // Most callers only end the transaction when this succeeds.
     _ykpiv_end_transaction(state);
     return res;
   }
