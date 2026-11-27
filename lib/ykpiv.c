@@ -132,9 +132,10 @@
  * while the PIN is not verified, those are recovered and retried as well.
  *
  * Checking the state sends commands even when nothing is recovered, leaving
- * PIV selected. ykpiv_auth_deauthenticate() clears the caches, so a logout in
- * the same process is not undone; a logout by another process is, on the next
- * failing operation, and the restored login is usable by every process sharing
+ * PIV selected. ykpiv_auth_deauthenticate() clears the caches, so that logout
+ * is not undone. Any other loss of the login is, on the next failing
+ * operation: a logout by another process, or ykpiv_get_pin_retries()
+ * unverifying the PIN. The restored login is usable by every process sharing
  * the device.
  *
  * Requires ENABLE_IMPLICIT_TRANSACTIONS, so the checks and the verification
@@ -2947,13 +2948,14 @@ ykpiv_rc ykpiv_auth_deauthenticate(ykpiv_state *state) {
 
   if (NULL == state) return YKPIV_ARGUMENT_ERROR;
 
-  if (YKPIV_OK != (res = _ykpiv_begin_transaction(state))) return res;
-
-  res = _ykpiv_auth_deauthenticate(state);
 #if ENABLE_APPLICATION_RECOVERY
   _cache_pin(state, NULL, 0);
   _cache_mgm_key(state, NULL, 0);
 #endif
+
+  if (YKPIV_OK != (res = _ykpiv_begin_transaction(state))) return res;
+
+  res = _ykpiv_auth_deauthenticate(state);
 
   _ykpiv_end_transaction(state);
   return res;
