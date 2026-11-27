@@ -1115,6 +1115,75 @@ START_TEST(test_reset_recovery_failure) {
   ck_assert_int_eq(res, YKPIV_OK);
 }
 END_TEST
+
+START_TEST(test_pin_cache_failed_attempt) {
+  ykpiv_rc res;
+  ykpiv_state *local_state;
+  unsigned char data[256] = {0};
+  unsigned char data_in[256] = {0};
+  int len = sizeof(data);
+  size_t len2 = sizeof(data);
+  int tries = 0;
+
+  // Older firmware can't tell whether a PIN attempt failed.
+  if (!is_version_compatible(g_state, 5, 3, 0))
+    return;
+
+  import_key(0x9a, YKPIV_PINPOLICY_DEFAULT);
+
+  // Cache the PIN on the global context.
+  res = ykpiv_verify(g_state, "123456", NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_decipher_data(g_state, data_in, (size_t)len, data, &len2, YKPIV_ALGO_RSA2048, 0x9a);
+  ck_assert_int_eq(res, YKPIV_OK);
+
+  // Guess a wrong PIN from another context and close it, forcing a card reset.
+  res = ykpiv_init(&local_state, true);
+  ck_assert_int_eq(res, YKPIV_OK);
+  ck_assert_ptr_nonnull(local_state);
+  res = ykpiv_connect(local_state, NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_verify(local_state, "654321", &tries);
+  ck_assert_int_eq(res, YKPIV_WRONG_PIN);
+  ck_assert_int_eq(tries, 2);
+  res = ykpiv_disconnect(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_done(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+
+  // The automatic reconnect on the global context must not re-verify the
+  // cached PIN: that would restore the retries and hide the failed attempt.
+  res = ykpiv_decipher_data(g_state, data_in, (size_t)len, data, &len2, YKPIV_ALGO_RSA2048, 0x9a);
+  ck_assert_int_eq(res, YKPIV_AUTHENTICATION_ERROR);
+  res = ykpiv_verify(g_state, NULL, &tries);
+  ck_assert_int_eq(res, YKPIV_WRONG_PIN);
+  ck_assert_int_eq(tries, 2);
+
+  // Restore the retries from another context and close it, forcing another
+  // card reset.
+  res = ykpiv_init(&local_state, true);
+  ck_assert_int_eq(res, YKPIV_OK);
+  ck_assert_ptr_nonnull(local_state);
+  res = ykpiv_connect(local_state, NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_verify(local_state, "123456", NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_disconnect(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_done(local_state);
+  ck_assert_int_eq(res, YKPIV_OK);
+
+  // The global context dropped the cached PIN, so it stays logged out...
+  res = ykpiv_decipher_data(g_state, data_in, (size_t)len, data, &len2, YKPIV_ALGO_RSA2048, 0x9a);
+  ck_assert_int_eq(res, YKPIV_AUTHENTICATION_ERROR);
+
+  // ...until it logs in again.
+  res = ykpiv_verify(g_state, "123456", NULL);
+  ck_assert_int_eq(res, YKPIV_OK);
+  res = ykpiv_decipher_data(g_state, data_in, (size_t)len, data, &len2, YKPIV_ALGO_RSA2048, 0x9a);
+  ck_assert_int_eq(res, YKPIV_OK);
+}
+END_TEST
 #endif
 
 static Suite *test_suite(void) {
@@ -1144,6 +1213,7 @@ static Suite *test_suite(void) {
   tcase_add_test(tc, test_generate_key);
   tcase_add_test(tc, test_pin_cache);
   tcase_add_test(tc, test_reset_recovery_failure);
+  tcase_add_test(tc, test_pin_cache_failed_attempt);
 
   // Must be last: tear down and re-test with custom memory allocator
   tcase_add_test(tc, test_allocator);
